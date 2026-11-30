@@ -1,0 +1,257 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, for example v1.0 or 1.2.3"
+        required: true
+        default: "v1.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "1.27.x"
+  ANDROID_NDK_VERSION: "27.2.12479018"
+  ANDROID_CMDLINE_TOOLS: "16111833"
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      name: ${{ steps.version.outputs.name }}
+      code: ${{ steps.version.outputs.code }}
+    steps:
+      - name: Normalise version
+        id: version
+        run: |
+          raw="${{ inputs.version }}"
+          raw="$(printf '%s' "$raw" | tr -d '[:space:]')"
+          tag="$raw"
+          case "$tag" in
+            v*) num="${tag#v}" ;;
+            *) num="$tag"; tag="v$tag" ;;
+          esac
+          if ! printf '%s' "$num" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$'; then
+            echo "::error::Invalid version '$raw'. Use v1.0, 1.2.3, ..."
+            exit 1
+          fi
+          IFS='.' read -r major minor patch <<< "$num"
+          major="${major:-0}"
+          minor="${minor:-0}"
+          patch="${patch:-0}"
+          code=$(( 10#$major * 10000 + 10#$minor * 100 + 10#$patch ))
+          {
+            echo "tag=$tag"
+            echo "name=$num"
+            echo "code=$code"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag (versionName=$num, versionCode=$code)"
+
+  android:
+    name: Android release APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go/go.sum
+
+      - name: Test proxy core
+        working-directory: go
+        run: go test ./...
+
+      - name: Set up Android SDK
+        run: |
+          SDK_ROOT="$RUNNER_TEMP/android-sdk"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cmdline-tools.zip" \
+            "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMDLINE_TOOLS}_latest.zip"
+          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$SDK_ROOT/cmdline-tools"
+          mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          for package in \
+            "platforms;android-24" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${ANDROID_NDK_VERSION}"; do
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "$package"
+          done
+
+      - name: Install gomobile
+        working-directory: go
+        run: |
+          MOBILE_VERSION="$(go list -m -f '{{.Version}}' golang.org/x/mobile)"
+          go install "golang.org/x/mobile/cmd/gomobile@${MOBILE_VERSION}"
+          go install "golang.org/x/mobile/cmd/gobind@${MOBILE_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build gomobile AAR
+        working-directory: go
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          gomobile init
+          mkdir -p ../android/app/libs
+          gomobile bind \
+            -target=android/arm64,android/amd64 \
+            -androidapi 24 \
+            -o ../android/app/libs/proxy.aar \
+            ./mobile
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :app:assembleRelease \
+            -PversionName="${{ needs.prepare.outputs.name }}" \
+            -PversionCode="${{ needs.prepare.outputs.code }}"
+
+      - name: Align and sign release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -z "${KEYSTORE_PASSWORD:-}" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is set but ANDROID_KEYSTORE_PASSWORD is missing."
+            exit 1
+          fi
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          INPUT="$(ls android/app/build/outputs/apk/release/*.apk | head -n1)"
+          OUTPUT="TuiBrave-${{ needs.prepare.outputs.name }}.apk"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$INPUT" aligned.apk
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > release.jks
+            ALIAS="${KEY_ALIAS:-tuibrave}"
+            KEYPASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks release.jks \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" \
+              --ks-key-alias "$ALIAS" \
+              --key-pass "pass:$KEYPASS" \
+              --out "$OUTPUT" aligned.apk
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; signing with a throwaway key."
+            echo "::warning::Upgrades will require uninstalling the previous build. Add the keystore secrets to keep a stable signature."
+            keytool -genkeypair -keystore release.jks -alias tuibrave -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass tuibrave -keypass tuibrave \
+              -dname "CN=TuiBrave, O=TuiBrave" >/dev/null 2>&1
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks release.jks \
+              --ks-pass pass:tuibrave \
+              --ks-key-alias tuibrave \
+              --key-pass pass:tuibrave \
+              --out "$OUTPUT" aligned.apk
+          fi
+          rm -f release.jks aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$OUTPUT"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: TuiBrave-*.apk
+          if-no-files-found: error
+
+  windows:
+    name: Windows release build
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: windows/go.sum
+
+      - name: Vet
+        working-directory: windows
+        run: go vet ./...
+
+      - name: Build
+        working-directory: windows
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath `
+            -ldflags "-H=windowsgui -s -w -X main.appVersion=${{ needs.prepare.outputs.tag }}" `
+            -o tuibrave.exe .
+          Compress-Archive -Path tuibrave.exe -Force `
+            -DestinationPath "../TuiBrave-${{ needs.prepare.outputs.name }}-windows-amd64.zip"
+
+      - name: Upload ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-zip
+          path: TuiBrave-*-windows-amd64.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [prepare, android, windows]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          ls -l dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; replacing its assets."
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "TuiBrave $TAG" \
+              --notes "TuiBrave $TAG
+
+          - \`TuiBrave-${{ needs.prepare.outputs.name }}.apk\` — Android (arm64-v8a, x86_64), release build.
+          - \`TuiBrave-${{ needs.prepare.outputs.name }}-windows-amd64.zip\` — Windows x64, portable exe.
+
+          Android: install the APK, then install the CA and enable the VPN. Windows: unzip and run \`tuibrave.exe\`, then install the CA and turn the proxy on. Both builds share the same Purchase ID (default \`TuiBrave-123\`)."
+          fi

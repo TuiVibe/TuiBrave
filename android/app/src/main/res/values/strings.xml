@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TuiBrave</string>
+    <string name="subtitle">On-device purchase proxy for Brave Origin on Android.</string>
+
+    <string name="order_id_label">Purchase ID</string>
+    <string name="order_id_helper">Letters, digits, . _ ~ - only. In Brave: Settings → General → Brave Origin, enter the same ID.</string>
+    <string name="order_id_error">Enter a valid purchase ID.</string>
+
+    <string name="vpn_title">Android VPN</string>
+    <string name="vpn_hint">To turn the VPN on, open Brave → Settings → General → Brave Origin and enter the same Purchase ID (default TuiBrave-123).</string>
+    <string name="status_off">Off</string>
+    <string name="status_starting">Starting…</string>
+    <string name="status_on">On — SOCKS5 %1$s</string>
+    <string name="status_error">Failed: %1$s</string>
+    <string name="status_revoked">Off — revoked by the system</string>
+    <string name="status_consent_denied">VPN permission was not granted.</string>
+    <string name="error_self_exclude">Cannot exclude the VPN app from its own tunnel.</string>
+    <string name="error_establish">Android refused to establish the VPN interface.</string>
+
+    <string name="cert_title">Certificate</string>
+    <string name="cert_installed">Installed as a trusted CA.</string>
+    <string name="cert_not_installed">Not installed. Install it before turning on the VPN.</string>
+    <string name="cert_failed">Could not create the local CA.</string>
+    <string name="cert_name">Name: %1$s</string>
+    <string name="cert_expires">Expires: %1$s</string>
+    <string name="cert_fingerprint">SHA-256 %1$s</string>
+    <string name="ca_name">TuiBrave</string>
+    <string name="install_cert">Install certificate</string>
+    <string name="save_cert">Save .crt file</string>
+    <string name="cert_remove">Remove certificate…</string>
+    <string name="cert_remove_hint">To remove it: Settings → Security → Encryption &amp; credentials → Trusted credentials → User, tap the certificate name, then Remove.</string>
+    <string name="cert_remove_title">Remove the trusted CA</string>
+    <string name="cert_remove_message">Android does not allow apps to remove a trusted CA.\n\n1. Open Settings → Security → Encryption &amp; credentials.\n2. Tap Trusted credentials → User.\n3. Tap \"%1$s\" and choose Remove.\n\nRemove it when you no longer need the local proxy.</string>
+    <string name="cert_remove_open_settings">Open credential settings</string>
+    <string name="cert_remove_unavailable">Could not open credential settings. Open Settings → Security → Trusted credentials.</string>
+    <string name="cert_saved">Certificate saved.</string>
+    <string name="cert_save_failed">Could not save the certificate.</string>
+    <string name="cert_no_saver">No compatible file manager or settings screen was found.</string>
+    <string name="cert_manual_title">Install the CA manually</string>
+    <string name="cert_manual_steps">Open Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate, then choose the saved brave-origin-ca.crt file.</string>
+    <string name="open_security_settings">Open security settings</string>
+
+    <string name="log_title">Log</string>
+    <string name="log_empty">No log lines yet.</string>
+    <string name="vpn_disclaimer">While the VPN is on, device traffic is routed through the local proxy. The CA private key stays on this device; remove the CA from trusted credentials when you are done.</string>
+</resources>

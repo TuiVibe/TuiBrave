@@ -1,0 +1,53 @@
+name: Windows build
+
+on:
+  push:
+    paths:
+      - "windows/**"
+      - "go/**"
+      - ".github/workflows/windows-build.yml"
+  pull_request:
+    paths:
+      - "windows/**"
+      - "go/**"
+      - ".github/workflows/windows-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build TuiBrave.exe
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: windows/go.sum
+
+      - name: Vet
+        working-directory: windows
+        run: go vet ./...
+
+      - name: Build
+        working-directory: windows
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          # -H=windowsgui: no console window appears when the exe is launched.
+          go build -trimpath -ldflags "-H=windowsgui -s -w" -o tuibrave.exe .
+          Get-Item tuibrave.exe | Format-List Name,Length
+
+      - name: Upload TuiBrave.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuibrave-windows-exe
+          path: windows/tuibrave.exe
+          if-no-files-found: error
