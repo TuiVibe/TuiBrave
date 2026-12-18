@@ -55,7 +55,8 @@ Outputs in `macos/dist/`:
 2. Click **Install Certificate**. Restart Brave afterwards so it picks up the
    new trust entry.
 3. Turn on the proxy switch. The app starts the loopback proxy and points the
-   active network service's HTTP/HTTPS proxy at it.
+   active network service's HTTP/HTTPS proxy at it. macOS may ask for an
+   administrator password the first time it changes network settings.
 4. Open Brave → **Settings → General → Brave Origin** and enter the same
    Purchase ID as in the app (default `TuiBrave-123`).
 5. Open `https://account.brave.com/?intent=recover&product=origin` in Brave and

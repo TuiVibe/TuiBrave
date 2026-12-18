@@ -27,12 +27,70 @@ static void tb_set_error(char **err, NSString *message) {
     }
 }
 
-static SCNetworkProtocolRef tb_copy_proxy_protocol(SCPreferencesRef *outPrefs, NSString **outServiceName) {
+static NSString *tb_shell_quote(NSString *s) {
+    return [NSString stringWithFormat:@"'%@'", [s stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
+}
+
+static int tb_run_tool(NSArray<NSString *> *args, NSString **output, NSString **errOut) {
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = args.firstObject;
+    task.arguments = [args subarrayWithRange:NSMakeRange(1, args.count - 1)];
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = pipe;
+    @try {
+        [task launch];
+    } @catch (NSException *exception) {
+        if (errOut) {
+            *errOut = exception.reason ?: @"could not run tool";
+        }
+        return -1;
+    }
+    [task waitUntilExit];
+    NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    if (output) {
+        *output = text;
+    }
+    if (errOut) {
+        *errOut = text;
+    }
+    return task.terminationStatus;
+}
+
+static int tb_run_admin(NSString *command, NSString **errOut) {
+    NSString *escaped = [command stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+    NSString *script = [NSString stringWithFormat:@"do shell script \"%@\" with administrator privileges", escaped];
+    return tb_run_tool(@[@"/usr/bin/osascript", @"-e", script], NULL, errOut);
+}
+
+// Try the command as the current user first; fall back to an administrator
+// prompt when macOS refuses the change.
+static int tb_run_proxy_command(NSString *command, char **err) {
+    NSString *out = nil;
+    int rc = tb_run_tool(@[@"/bin/sh", @"-c", command], NULL, &out);
+    if (rc == 0) {
+        return 0;
+    }
+    NSString *adminOut = nil;
+    int adminRC = tb_run_admin(command, &adminOut);
+    if (adminRC == 0) {
+        return 0;
+    }
+    NSString *message = adminOut.length > 0 ? adminOut : out;
+    if (message.length == 0) {
+        message = @"could not update network proxy settings";
+    }
+    tb_set_error(err, [message stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
+    return adminRC != 0 ? adminRC : rc;
+}
+
+static NSString *tb_active_service_name(void) {
     SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("TuiBrave"), NULL);
     if (!prefs) {
-        return NULL;
+        return nil;
     }
-
     CFStringRef primary = NULL;
     SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("TuiBrave"), NULL, NULL);
     if (store) {
@@ -69,84 +127,63 @@ static SCNetworkProtocolRef tb_copy_proxy_protocol(SCPreferencesRef *outPrefs, N
             CFRelease(services);
         }
     }
-    if (!service) {
-        CFRelease(prefs);
-        return NULL;
+    NSString *name = nil;
+    if (service) {
+        CFStringRef cfName = SCNetworkServiceGetName(service);
+        if (cfName) {
+            name = [NSString stringWithString:(__bridge NSString *)cfName];
+        }
+        CFRelease(service);
     }
+    CFRelease(prefs);
+    return name;
+}
 
-    SCNetworkProtocolRef proto = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeProxies);
-    if (!proto) {
-        if (SCNetworkServiceAddProtocolType(service, kSCNetworkProtocolTypeProxies)) {
-            proto = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeProxies);
+static NSDictionary *tb_parse_proxy_output(NSString *text) {
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSRange colon = [line rangeOfString:@":"];
+        if (colon.location == NSNotFound) {
+            continue;
+        }
+        NSString *key = [[line substringToIndex:colon.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSString *value = [[line substringFromIndex:colon.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (key.length > 0) {
+            dict[key] = value;
         }
     }
-    if (outServiceName) {
-        CFStringRef name = SCNetworkServiceGetName(service);
-        *outServiceName = name ? [NSString stringWithString:(__bridge NSString *)name] : @"network service";
-    }
-    CFRelease(service);
-    if (!proto) {
-        CFRelease(prefs);
-        return NULL;
-    }
-    *outPrefs = prefs;
-    return proto;
+    return dict;
+}
+
+static NSDictionary *tb_read_proxy_state(NSString *service) {
+    NSString *webText = nil;
+    NSString *secureText = nil;
+    tb_run_tool(@[@"/usr/sbin/networksetup", @"-getwebproxy", service], &webText, NULL);
+    tb_run_tool(@[@"/usr/sbin/networksetup", @"-getsecurewebproxy", service], &secureText, NULL);
+    NSDictionary *web = tb_parse_proxy_output(webText ?: @"");
+    NSDictionary *secure = tb_parse_proxy_output(secureText ?: @"");
+    return @{
+        @"service": service ?: @"",
+        @"webEnabled": @([web[@"Enabled"] isEqualToString:@"Yes"]),
+        @"webServer": web[@"Server"] ?: @"",
+        @"webPort": web[@"Port"] ?: @"0",
+        @"secureEnabled": @([secure[@"Enabled"] isEqualToString:@"Yes"]),
+        @"secureServer": secure[@"Server"] ?: @"",
+        @"securePort": secure[@"Port"] ?: @"0",
+    };
 }
 
 char *tb_sysproxy_snapshot(void) {
     @autoreleasepool {
-        SCPreferencesRef prefs = NULL;
-        SCNetworkProtocolRef proto = tb_copy_proxy_protocol(&prefs, NULL);
-        if (!proto) {
+        NSString *service = tb_active_service_name();
+        if (service.length == 0) {
             return tb_strdup("");
         }
-        CFDictionaryRef current = SCNetworkProtocolGetConfiguration(proto);
-        NSDictionary *dict = current ? (__bridge NSDictionary *)current : @{};
-        NSError *error = nil;
-        NSData *data = [NSPropertyListSerialization dataWithPropertyList:dict
-                                                                  format:NSPropertyListXMLFormat_v1_0
-                                                                 options:0
-                                                                   error:&error];
-        NSString *encoded = data ? [data base64EncodedStringWithOptions:0] : @"";
-        CFRelease(proto);
-        CFRelease(prefs);
+        NSDictionary *state = tb_read_proxy_state(service);
+        NSData *data = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
+        NSString *encoded = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
         return tb_strdup(encoded.UTF8String);
     }
-}
-
-static int tb_apply_proxy_dictionary(NSDictionary *dict, char **err) {
-    SCPreferencesRef prefs = NULL;
-    SCNetworkProtocolRef proto = tb_copy_proxy_protocol(&prefs, NULL);
-    if (!proto) {
-        tb_set_error(err, @"no active network service with a proxies protocol");
-        return 1;
-    }
-    if (!SCPreferencesLock(prefs, TRUE)) {
-        NSString *msg = [NSString stringWithFormat:@"could not lock network preferences: %s", SCErrorString(SCError())];
-        CFRelease(proto);
-        CFRelease(prefs);
-        tb_set_error(err, msg);
-        return 1;
-    }
-    BOOL ok = SCNetworkProtocolSetConfiguration(proto, (__bridge CFDictionaryRef)dict);
-    if (ok) {
-        ok = SCPreferencesCommitChanges(prefs);
-    }
-    if (ok) {
-        ok = SCPreferencesApplyChanges(prefs);
-    }
-    NSString *failure = nil;
-    if (!ok) {
-        failure = [NSString stringWithFormat:@"could not update network proxy settings: %s", SCErrorString(SCError())];
-    }
-    SCPreferencesUnlock(prefs);
-    CFRelease(proto);
-    CFRelease(prefs);
-    if (!ok) {
-        tb_set_error(err, failure ?: @"could not update network proxy settings");
-        return 1;
-    }
-    return 0;
 }
 
 int tb_sysproxy_apply(const char *host, int port, char **err) {
@@ -154,40 +191,24 @@ int tb_sysproxy_apply(const char *host, int port, char **err) {
         if (err) {
             *err = NULL;
         }
-        SCPreferencesRef prefs = NULL;
-        SCNetworkProtocolRef proto = tb_copy_proxy_protocol(&prefs, NULL);
-        if (!proto) {
-            tb_set_error(err, @"no active network service with a proxies protocol");
+        NSString *service = tb_active_service_name();
+        if (service.length == 0) {
+            tb_set_error(err, @"no active network service found");
             return 1;
         }
-        CFDictionaryRef current = SCNetworkProtocolGetConfiguration(proto);
-        NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithDictionary:current ? (__bridge NSDictionary *)current : @{}];
-        CFRelease(proto);
-        CFRelease(prefs);
-
         NSString *hostStr = host ? [NSString stringWithUTF8String:host] : @"127.0.0.1";
-        NSNumber *portNum = @(port);
-        dict[(NSString *)kSCPropNetProxiesHTTPEnable] = @YES;
-        dict[(NSString *)kSCPropNetProxiesHTTPProxy] = hostStr;
-        dict[(NSString *)kSCPropNetProxiesHTTPPort] = portNum;
-        dict[(NSString *)kSCPropNetProxiesHTTPSEnable] = @YES;
-        dict[(NSString *)kSCPropNetProxiesHTTPSProxy] = hostStr;
-        dict[(NSString *)kSCPropNetProxiesHTTPSPort] = portNum;
-        dict[(NSString *)kSCPropNetProxiesExcludeSimpleHostnames] = @YES;
-
-        NSMutableArray *exceptions = [NSMutableArray array];
-        id existing = dict[(NSString *)kSCPropNetProxiesExceptionsList];
-        if ([existing isKindOfClass:[NSArray class]]) {
-            [exceptions addObjectsFromArray:existing];
-        }
-        for (NSString *item in @[@"localhost", @"127.0.0.1", @"*.local"]) {
-            if (![exceptions containsObject:item]) {
-                [exceptions addObject:item];
-            }
-        }
-        dict[(NSString *)kSCPropNetProxiesExceptionsList] = exceptions;
-
-        return tb_apply_proxy_dictionary(dict, err);
+        NSString *qService = tb_shell_quote(service);
+        NSString *qHost = tb_shell_quote(hostStr);
+        NSString *command = [NSString stringWithFormat:
+            @"/usr/sbin/networksetup -setwebproxy %@ %@ %d && "
+             "/usr/sbin/networksetup -setwebproxystate %@ on && "
+             "/usr/sbin/networksetup -setsecurewebproxy %@ %@ %d && "
+             "/usr/sbin/networksetup -setsecurewebproxystate %@ on",
+            qService, qHost, port,
+            qService,
+            qService, qHost, port,
+            qService];
+        return tb_run_proxy_command(command, err);
     }
 }
 
@@ -199,22 +220,41 @@ int tb_sysproxy_restore(const char *snapshot, char **err) {
         if (!snapshot || !*snapshot) {
             return 0;
         }
-        NSString *encoded = [NSString stringWithUTF8String:snapshot];
-        NSData *data = encoded ? [[NSData alloc] initWithBase64EncodedString:encoded options:0] : nil;
-        if (!data) {
+        NSData *data = [[NSString stringWithUTF8String:snapshot] dataUsingEncoding:NSUTF8StringEncoding];
+        id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![obj isKindOfClass:[NSDictionary class]]) {
             tb_set_error(err, @"invalid saved proxy snapshot");
             return 1;
         }
-        NSError *parseError = nil;
-        id plist = [NSPropertyListSerialization propertyListWithData:data
-                                                             options:NSPropertyListImmutable
-                                                              format:NULL
-                                                               error:&parseError];
-        if (![plist isKindOfClass:[NSDictionary class]]) {
-            tb_set_error(err, @"invalid saved proxy snapshot");
-            return 1;
+        NSDictionary *saved = (NSDictionary *)obj;
+        NSString *service = [saved[@"service"] isKindOfClass:[NSString class]] ? saved[@"service"] : @"";
+        if (service.length == 0) {
+            return 0;
         }
-        return tb_apply_proxy_dictionary((NSDictionary *)plist, err);
+        NSString *qService = tb_shell_quote(service);
+        NSMutableArray<NSString *> *commands = [NSMutableArray array];
+
+        if ([saved[@"webEnabled"] boolValue]) {
+            NSString *server = saved[@"webServer"] ?: @"";
+            NSString *port = saved[@"webPort"] ?: @"0";
+            [commands addObject:[NSString stringWithFormat:@"/usr/sbin/networksetup -setwebproxy %@ %@ %@",
+                                 qService, tb_shell_quote(server), port]];
+            [commands addObject:[NSString stringWithFormat:@"/usr/sbin/networksetup -setwebproxystate %@ on", qService]];
+        } else {
+            [commands addObject:[NSString stringWithFormat:@"/usr/sbin/networksetup -setwebproxystate %@ off", qService]];
+        }
+
+        if ([saved[@"secureEnabled"] boolValue]) {
+            NSString *server = saved[@"secureServer"] ?: @"";
+            NSString *port = saved[@"securePort"] ?: @"0";
+            [commands addObject:[NSString stringWithFormat:@"/usr/sbin/networksetup -setsecurewebproxy %@ %@ %@",
+                                 qService, tb_shell_quote(server), port]];
+            [commands addObject:[NSString stringWithFormat:@"/usr/sbin/networksetup -setsecurewebproxystate %@ on", qService]];
+        } else {
+            [commands addObject:[NSString stringWithFormat:@"/usr/sbin/networksetup -setsecurewebproxystate %@ off", qService]];
+        }
+
+        return tb_run_proxy_command([commands componentsJoinedByString:@" && "], err);
     }
 }
 
