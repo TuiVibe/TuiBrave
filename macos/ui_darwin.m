@@ -58,7 +58,7 @@ static SCNetworkProtocolRef tb_copy_proxy_protocol(SCPreferencesRef *outPrefs, N
             CFIndex count = CFArrayGetCount(services);
             for (CFIndex i = 0; i < count; i++) {
                 SCNetworkServiceRef candidate = (SCNetworkServiceRef)CFArrayGetValueAtIndex(services, i);
-                if (SCNetworkServiceIsEnabled(candidate)) {
+                if (SCNetworkServiceGetEnabled(candidate)) {
                     service = (SCNetworkServiceRef)CFRetain(candidate);
                     break;
                 }
