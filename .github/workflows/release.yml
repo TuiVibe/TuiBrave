@@ -221,9 +221,43 @@ jobs:
           path: TuiBrave-*-windows-amd64.zip
           if-no-files-found: error
 
+  macos:
+    name: macOS release build
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: macos/go.sum
+
+      - name: Test proxy core
+        working-directory: go
+        run: go test ./...
+
+      - name: Build macOS app
+        run: |
+          chmod +x macos/build.sh
+          macos/build.sh "${{ needs.prepare.outputs.tag }}" "${{ needs.prepare.outputs.name }}"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-app
+          path: |
+            macos/dist/TuiBrave-*-macos-universal.zip
+            macos/dist/TuiBrave-*-macos-universal.dmg
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub release
-    needs: [prepare, android, windows]
+    needs: [prepare, android, windows, macos]
     runs-on: ubuntu-latest
 
     steps:
@@ -252,6 +286,8 @@ jobs:
 
           - \`TuiBrave-${{ needs.prepare.outputs.name }}.apk\` — Android (arm64-v8a, x86_64), release build.
           - \`TuiBrave-${{ needs.prepare.outputs.name }}-windows-amd64.zip\` — Windows x64, portable exe.
+          - \`TuiBrave-${{ needs.prepare.outputs.name }}-macos-universal.zip\` — macOS universal (arm64 + amd64) app bundle.
+          - \`TuiBrave-${{ needs.prepare.outputs.name }}-macos-universal.dmg\` — macOS universal disk image.
 
-          Android: install the APK, then install the CA and enable the VPN. Windows: unzip and run \`tuibrave.exe\`, then install the CA and turn the proxy on. Both builds share the same Purchase ID (default \`TuiBrave-123\`)."
+          Android: install the APK, then install the CA and enable the VPN. Windows: unzip and run \`tuibrave.exe\`, then install the CA and turn the proxy on. macOS: open the app from the zip or dmg, install the CA, then turn the proxy on. All builds share the same Purchase ID (default \`TuiBrave-123\`)."
           fi

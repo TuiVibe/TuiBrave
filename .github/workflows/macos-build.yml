@@ -1,0 +1,51 @@
+name: macOS build
+
+on:
+  push:
+    paths:
+      - "macos/**"
+      - "go/**"
+      - ".github/workflows/macos-build.yml"
+  pull_request:
+    paths:
+      - "macos/**"
+      - "go/**"
+      - ".github/workflows/macos-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build TuiBrave.app
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: macos/go.sum
+
+      - name: Test proxy core
+        working-directory: go
+        run: go test ./...
+
+      - name: Build macOS app
+        run: |
+          chmod +x macos/build.sh
+          macos/build.sh
+
+      - name: Upload macOS app
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuibrave-macos-app
+          path: |
+            macos/dist/TuiBrave-dev-macos-universal.zip
+            macos/dist/TuiBrave-dev-macos-universal.dmg
+          if-no-files-found: error
